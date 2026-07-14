@@ -1,0 +1,117 @@
+name: Capture MixTrends source
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  capture:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Capture HTML and same-origin assets
+        shell: bash
+        run: |
+          set -euxo pipefail
+          mkdir -p artifacts/source artifacts/mirror
+
+          curl --fail --show-error --silent --location \
+            --retry 3 --retry-delay 2 \
+            --user-agent 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36' \
+            --dump-header artifacts/headers.txt \
+            https://mixtrends.ru/ \
+            --output artifacts/source/index.html
+
+          wget \
+            --mirror \
+            --page-requisites \
+            --convert-links \
+            --adjust-extension \
+            --no-parent \
+            --domains=mixtrends.ru,www.mixtrends.ru \
+            --directory-prefix=artifacts/mirror \
+            --user-agent='Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/126 Safari/537.36' \
+            https://mixtrends.ru/ || true
+
+          python - <<'PY'
+          from html.parser import HTMLParser
+          from pathlib import Path
+          from urllib.parse import urljoin, urlparse
+          import json
+          import re
+
+          root = Path('artifacts')
+          html = (root / 'source/index.html').read_text(encoding='utf-8', errors='replace')
+
+          class Links(HTMLParser):
+              def __init__(self):
+                  super().__init__()
+                  self.items = []
+              def handle_starttag(self, tag, attrs):
+                  data = dict(attrs)
+                  for key in ('src', 'href', 'data-src', 'poster'):
+                      value = data.get(key)
+                      if value:
+                          self.items.append({'tag': tag, 'attribute': key, 'value': value})
+
+          parser = Links()
+          parser.feed(html)
+          resolved = []
+          for item in parser.items:
+              value = item['value']
+              if value.startswith(('data:', 'javascript:', 'mailto:', 'tel:', '#')):
+                  continue
+              absolute = urljoin('https://mixtrends.ru/', value)
+              parsed = urlparse(absolute)
+              item = {**item, 'absolute': absolute, 'same_origin': parsed.netloc in {'mixtrends.ru', 'www.mixtrends.ru'}}
+              resolved.append(item)
+
+          title_match = re.search(r'<title[^>]*>(.*?)</title>', html, re.I | re.S)
+          payload = {
+              'url': 'https://mixtrends.ru/',
+              'title': re.sub(r'\s+', ' ', title_match.group(1)).strip() if title_match else None,
+              'html_bytes': len(html.encode('utf-8')),
+              'references': resolved,
+          }
+          (root / 'capture.json').write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding='utf-8')
+          print(json.dumps(payload, ensure_ascii=False, indent=2)[:12000])
+          PY
+
+      - name: Capture desktop screenshot
+        shell: bash
+        run: |
+          set -euxo pipefail
+          CHROME="$(command -v google-chrome || command -v google-chrome-stable || command -v chromium || command -v chromium-browser || true)"
+          if [ -n "$CHROME" ]; then
+            "$CHROME" \
+              --headless=new \
+              --disable-gpu \
+              --no-sandbox \
+              --hide-scrollbars \
+              --window-size=1440,1600 \
+              --screenshot=artifacts/mixtrends-home.png \
+              https://mixtrends.ru/ || true
+          fi
+
+      - name: Inventory captured files
+        shell: bash
+        run: |
+          echo '--- artifact inventory ---'
+          find artifacts -type f -printf '%p %s bytes\n' | sort | head -300
+          echo '--- index excerpt ---'
+          sed -n '1,240p' artifacts/source/index.html
+
+      - name: Upload capture bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: mixtrends-capture
+          path: artifacts
+          if-no-files-found: error
+          retention-days: 3
